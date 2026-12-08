@@ -226,8 +226,15 @@ textarea{min-height:120px;resize:vertical}
         <h3 style="margin-bottom:10px">Últimas notas</h3>
         <div class="hist" id="hist"></div>
       </div>
+      <div class="card" id="calCard">
+        <h3>Ajuste del micrófono</h3>
+        <p class="small mut" id="calInfo" style="margin:6px 0 12px"></p>
+        <button class="btn" id="calBtn">Calibrar con mi piano</button>
+        <label class="f" style="margin-top:14px">Sensibilidad<input type="range" id="sens" min="0.5" max="2" step="0.1" value="1"></label>
+        <p class="small mut" style="margin:6px 0 0">Más sensibilidad: oye notas suaves, pero se puede confundir con ruido. Menos: solo notas claras.</p>
+      </div>
       <div class="card small mut" id="micHelp">
-        <b style="color:var(--ink)">Consejo:</b> pon el móvil u ordenador cerca del piano, en una habitación sin ruido. Si tienes piano digital con cable USB, pulsa <b style="color:var(--ink)">Teclado MIDI</b>: es más preciso que el micro.
+        <b style="color:var(--ink)">Para que te oiga perfecto:</b> móvil sobre el atril con el micro hacia las cuerdas, sin funda, habitación sin tele ni ruido, toca firme. Si la app suena a la vez, usa auriculares. Si tienes piano digital con cable USB, pulsa <b style="color:var(--ink)">Teclado MIDI</b>: es más preciso que el micro.
       </div>
     </div>
   </div>
@@ -309,6 +316,7 @@ textarea{min-height:120px;resize:vertical}
 .fg{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px}
 .tg{display:flex;gap:8px;align-items:center;font-size:14px;min-height:44px}
 .tg input{width:20px;height:20px;accent-color:var(--acc)}
+input[type=range]{accent-color:var(--acc);width:100%}
 .jseq{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
 .jseq .chip.cur{background:var(--acc);color:#1a0b07;border-color:var(--acc)}
 </style>
@@ -447,31 +455,91 @@ function playChord(r,q,arp){A();const v=voice(r,q),t=ac.currentTime;v.forEach((m
 
 /* ---------- entrada de notas (micro, MIDI, toque) ---------- */
 const hist=[];
-function noteIn(m,src){kb.flash(m,'on',350);hist.unshift(m);hist.length=Math.min(hist.length,14);$('#hist').innerHTML=hist.map(x=>`<span class="chip">${esc(nm(x))}<span class="mut small">${Math.floor(x/12)-1}</span></span>`).join('');if(src!=='mic')showBig(m,null,0);if(L)lessonIn(m);if(J.on)jamIn(m)}
+function noteIn(m,src){kb.flash(m,'on',350);hist.unshift(m);hist.length=Math.min(hist.length,14);$('#hist').innerHTML=hist.map(x=>`<span class="chip">${esc(nm(x))}<span class="mut small">${Math.floor(x/12)-1}</span></span>`).join('');if(src!=='mic')showBig(m,null,0);if(L)lessonIn(m,src);if(J.on)jamIn(m)}
 function showBig(m,f,c){$('#bigN').innerHTML=esc(nshort(m))+'<sub>'+(Math.floor(m/12)-1)+'</sub>';$('#bigE').textContent=D.names==='en'?ES[m%12]:EN[m%12]+(f?' · '+f.toFixed(1)+' Hz':'');$('#cent').style.left=(50+c)+'%';$('#cent').style.background=Math.abs(c)<12?'var(--ok)':'var(--gold)'}
 
-let an,tb,fb,micOn=false,stream,st={m:-1,n:0},emitted=-1,prev=0,sil=0,lastEmit=0,fr=0;const chroma=new Float32Array(12);
+/* ---------- motor de escucha v2: espectro de 88 teclas + MPM + calibración ---------- */
+const FN=8192,WN=4096;
+let an,tb,micOn=false,stream,lastProc=0,sr=48000,bw=sr/FN,floorN=0,lastMpm=null,CALM=null,missT=null;
+const p1=new Float32Array(FN/2),p2=new Float32Array(FN/2),fx=new Float32Array(FN/2),re=new Float32Array(FN),im=new Float32Array(FN),mag=new Float32Array(FN/2),flo=new Float32Array(FN/2),wsp=new Float32Array(FN/2),res=new Float32Array(FN/2),hann=new Float32Array(FN);
+for(let i=0;i<FN;i++)hann[i]=.5-.5*Math.cos(2*Math.PI*i/(FN-1));
+const pend=new Float64Array(128),env=new Float32Array(128),lastOn=new Float64Array(128),raw=new Float32Array(128),KF=new Float32Array(128);
+const calv=()=>D.cal||{thr:2.4,ref:440,sens:1};
+const thrNow=()=>CALM?1.6:calv().thr/(calv().sens||1);
+function keyFreqs(){const ref=calv().ref||440;for(let k=21;k<=108;k++)KF[k]=ref*2**((k-69)/12)}
+keyFreqs();
+function fft(x,y){const n=x.length;for(let i=1,j=0;i<n;i++){let b=n>>1;for(;j&b;b>>=1)j^=b;j^=b;if(i<j){let t=x[i];x[i]=x[j];x[j]=t;t=y[i];y[i]=y[j];y[j]=t}}
+  for(let len=2;len<=n;len<<=1){const a=-2*Math.PI/len,wr=Math.cos(a),wi=Math.sin(a),h=len>>1;for(let i=0;i<n;i+=len){let cr=1,ci=0;for(let j=0;j<h;j++){const k=i+j,l=k+h,tr=x[l]*cr-y[l]*ci,ti=x[l]*ci+y[l]*cr;x[l]=x[k]-tr;y[l]=y[k]-ti;x[k]+=tr;y[k]+=ti;const nr=cr*wr-ci*wi;ci=cr*wi+ci*wr;cr=nr}}}}
+/* Método de McLeod (MPM): tono exacto de una nota sola, con pocos errores de octava */
+function mpm(x){re.fill(0);im.fill(0);let e=0;for(let i=0;i<WN;i++){re[i]=x[i];e+=x[i]*x[i]}if(e<1e-5)return null;fft(re,im);for(let i=0;i<FN;i++){re[i]=re[i]*re[i]+im[i]*im[i];im[i]=0}fft(re,im);
+  const T=WN>>1,n=new Float32Array(T);let m=2*e;for(let t=0;t<T;t++){if(t>0)m-=x[t-1]*x[t-1]+x[WN-t]*x[WN-t];n[t]=m>0?2*(re[t]/FN)/m:0}
+  let t=1;while(t<T&&n[t]>0)t++;const pk=[];let best=0;
+  while(t<T){while(t<T&&n[t]<=0)t++;let p=-1,v=0;while(t<T&&n[t]>0){if(n[t]>v){v=n[t];p=t}t++}if(p>0){pk.push([p,v]);if(v>best)best=v}}
+  if(!pk.length||best<.5)return null;const[p,v]=pk.find(q=>q[1]>=.88*best);let tau=p;
+  if(p>0&&p<T-1){const a=n[p-1],b=n[p],c=n[p+1],d=a-2*b+c;if(d)tau=p+.5*(a-c)/d}return{f:sr/tau,c:v}}
+/* Fuerza de cada tecla: suma sus armónicos (con la "inarmonía" propia de las cuerdas de piano) */
+function harm(k,fn){const f0=KF[k],B=k<40?.0002:k<70?.0004:.0008;for(let h=1;h<=8;h++){const f=h*f0*Math.sqrt(1+B*h*h);if(f>5200)break;const b=Math.round(f/bw),tol=Math.max(1,Math.round(f*.014/bw));fn(h,Math.max(1,b-tol),Math.min(FN/2-1,b+tol))}}
+function sal(sp,k){let s=0,ws=0;harm(k,(h,a,b)=>{let mx=0;for(let i=a;i<=b;i++)if(sp[i]>mx)mx=sp[i];const w=h**-.6;s+=w*mx;ws+=w});return ws?s/Math.sqrt(ws):0}
+function rootOk(k,sp=wsp){let ok=false;harm(k,(h,a,b)=>{if(h<=2)for(let i=a;i<=b;i++)if(sp[i]>0)ok=true});return ok}
+function pickNotes(sp,T,rel,max){res.set(sp);const out=[];let first=0;for(let it=0;it<max;it++){let bk=0,bs=0;for(let k=28;k<=96;k++){const s=sal(res,k)*(k>84?.75:1);if(s>bs){bs=s;bk=k}}if(bs<T||(it&&bs<rel*first))break;if(!it)first=bs;if(rootOk(bk,sp))out.push(bk);supp(res,bk)}return out}
+function measureCents(k){const B=k<40?.0002:k<70?.0004:.0008,cs=[];for(let h=1;h<=6;h++){const st=Math.sqrt(1+B*h*h),f=h*KF[k]*st;if(f>5000)break;const lo=Math.max(2,Math.floor(f*2**(-.05)/bw)),hi=Math.min(FN/2-2,Math.ceil(f*2**(.05)/bw));let bi=lo;for(let i=lo;i<=hi;i++)if(mag[i]>mag[bi])bi=i;if(mag[bi]<flo[bi]*6)continue;const a=Math.log(mag[bi-1]+1e-9),b=Math.log(mag[bi]),c=Math.log(mag[bi+1]+1e-9),d=a-2*b+c,off=d?.5*(a-c)/d:0;cs.push(1200*Math.log2((bi+off)*bw/f))}if(cs.length<2)return null;cs.sort((a,b)=>a-b);return cs[cs.length>>1]}
+function supp(sp,k){harm(k,(h,a,b)=>{for(let i=a;i<=b;i++)sp[i]*=.08})}
+function expected(){const t=L&&L.notes[L.cur];if(!t)return[];return[t.m-12,t.m,t.m+12].filter(k=>k>=24&&k<=108)}
 async function micToggle(){if(micOn){stream.getTracks().forEach(t=>t.stop());micOn=false;updMic();return}
   if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){micErr();return}
-  try{A();stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}})}catch(e){micErr();return}
-  const src=ac.createMediaStreamSource(stream);an=ac.createAnalyser();an.fftSize=8192;an.smoothingTimeConstant=0;src.connect(an);tb=new Float32Array(an.fftSize);fb=new Float32Array(an.frequencyBinCount);micOn=true;updMic();toast('Micrófono activado. ¡Toca!');loop()}
+  try{A();stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:1}})}catch(e){try{stream=await navigator.mediaDevices.getUserMedia({audio:true})}catch(e2){micErr();return}}
+  const src=ac.createMediaStreamSource(stream);an=ac.createAnalyser();an.fftSize=FN;an.smoothingTimeConstant=0;src.connect(an);tb=new Float32Array(FN);sr=ac.sampleRate;bw=sr/FN;keyFreqs();floorN=0;env.fill(0);micOn=true;updMic();
+  if(!D.cal)setTimeout(calOpen,300);else toast('Escuchando. Un segundo de silencio para medir el ruido.');loop()}
 function updMic(){$('#micBtn').classList.toggle('on',micOn);$('#micTxt').textContent=micOn?'Escuchando…':'Activar micrófono';if(!micOn)$('#lvl').style.width='0'}
-function micErr(){$('#micHelp').innerHTML='<b style="color:var(--bad)">No he podido usar el micrófono.</b> Ábrela en <b style="color:var(--ink)">Google Chrome</b> (o instalada en el móvil) y, cuando pregunte, pulsa <b style="color:var(--ink)">Permitir</b>. Si dijiste que no, pulsa el candado junto a la dirección y activa el micrófono.';toast('Permite el micrófono en Chrome')}
+function micErr(){$('#micHelp').innerHTML='<b style="color:var(--bad)">No he podido usar el micrófono.</b> Si la tienes instalada en el iPhone: Ajustes → Safari → Micrófono → Permitir, y vuelve a abrirla. En Chrome: pulsa el candado junto a la dirección y activa el micrófono.';toast('Permite el micrófono')}
 $('#micBtn').onclick=micToggle;
-function acf(b,sr){let N=b.length,r1=0,r2=N-1;for(let i=0;i<N/2;i++)if(Math.abs(b[i])<.2){r1=i;break}for(let i=1;i<N/2;i++)if(Math.abs(b[N-i])<.2){r2=N-i;break}
-  const x=b.slice(r1,r2);N=x.length;const H=N>>1,c=new Float32Array(H);for(let i=0;i<H;i++){let s=0;for(let j=0;j<N-i;j++)s+=x[j]*x[j+i];c[i]=s}
-  let d=0;while(d<H-1&&c[d]>c[d+1])d++;let mv=-1,mp=-1;for(let i=d;i<H;i++)if(c[i]>mv){mv=c[i];mp=i}
-  if(mp<1||mp>=H-1)return -1;const a=(c[mp-1]+c[mp+1]-2*c[mp])/2,bb=(c[mp+1]-c[mp-1])/2;return sr/(a?mp-bb/(2*a):mp)}
-function loop(){if(!micOn)return;requestAnimationFrame(loop);an.getFloatTimeDomainData(tb);const b=tb.subarray(tb.length-2048);let rms=0;for(let i=0;i<b.length;i++)rms+=b[i]*b[i];rms=Math.sqrt(rms/b.length);$('#lvl').style.width=Math.min(100,rms*600)+'%';
-  const muted=performance.now()<muteUntil,now=performance.now();const f=rms>.008&&!muted?acf(b,ac.sampleRate):-1;
-  if(f>27&&f<4200){const mf=12*Math.log2(f/440)+69,m=Math.round(mf),c=Math.round((mf-m)*100);if(m>=21&&m<=108){showBig(m,f,c);if(m===st.m)st.n++;else st={m,n:1};
-    const onset=rms>prev*1.7&&rms>.02;
-    if(st.n===3&&(m!==emitted||sil>4)&&now-lastEmit>120){emitted=m;lastEmit=now;noteIn(m,'mic')}else if(onset&&st.n>=3&&m===emitted&&now-lastEmit>180){lastEmit=now;noteIn(m,'mic')}}sil=0}
-  else{sil++;if(sil>6)emitted=-1}
-  prev=rms;
-  if(++fr%3===0&&!muted){an.getFloatFrequencyData(fb);const bw=ac.sampleRate/an.fftSize,cur=new Float32Array(12);for(let i=Math.floor(60/bw);i<Math.min(fb.length,2100/bw);i++){const db=fb[i];if(db<-80)continue;const a=10**(db/20),fq=i*bw,pc=((Math.round(12*Math.log2(fq/440))+69)%12+12)%12;cur[pc]+=a*a}for(let k=0;k<12;k++)chroma[k]=chroma[k]*.8+cur[k]*.2;if(fr%9===0)chordGuess(rms)}}
-function chordGuess(rms){let s=0;for(const v of chroma)s+=v;if(rms<.012||!s){return}const c=[...chroma].map(v=>v/s);let best=null,bs=0;for(let r=0;r<12;r++)for(const q of['','m']){const t=QUAL[q].map(i=>(r+i)%12);if(t.some(p=>c[p]<.07))continue;const sc=c[t[0]]*1.15+c[t[1]]+c[t[2]];if(sc>bs){bs=sc;best=[r,q]}}
-  if(best&&bs>.6)setChord(best[0],best[1],Math.round(Math.min(1,bs)*100)+'% seguro')}
+function loop(){if(!micOn)return;requestAnimationFrame(loop);const now=performance.now();if(now-lastProc<30)return;lastProc=now;proc(now)}
+function proc(now){nowv=now;an.getFloatTimeDomainData(tb);let rms=0;for(let i=FN-2048;i<FN;i++)rms+=tb[i]*tb[i];rms=Math.sqrt(rms/2048);$('#lvl').style.width=Math.min(100,rms*700)+'%';
+  for(let i=0;i<FN;i++){re[i]=tb[i]*hann[i];im[i]=0}fft(re,im);for(let i=0;i<FN/2;i++)mag[i]=Math.hypot(re[i],im[i]);
+  const quietPh=CALM&&CALM.ph==='q',init=floorN<12||quietPh;
+  let mx=0;for(let i=2;i<FN/2;i++)if(mag[i]>mx)mx=mag[i];const pkMin=mx*.004;
+  for(let i=1;i<FN/2-1;i++){const m=mag[i];if(init)flo[i]=floorN?flo[i]*.8+m*.2:m;else if(m<flo[i])flo[i]=flo[i]*.9+m*.1;else flo[i]*=1.002;if(flo[i]<1e-6)flo[i]=1e-6;const r=m/flo[i];wsp[i]=(r>3&&m>pkMin&&m>mag[i-1]&&m>=mag[i+1])?Math.log(r-1.5):0}
+  floorN++;
+  if(CALM)calTick(now);
+  const muted=now<muteUntil;if(init||muted){for(let i=0;i<FN/2;i++){p2[i]=p1[i];p1[i]=Math.log(mag[i]+1e-9)}return}
+  const T=thrNow();
+  let flux=0;for(let i=1;i<FN/2;i++){const l=Math.log(mag[i]+1e-9),pv=p1[i]>p2[i]?p1[i]:p2[i],d=l-pv-.4;fx[i]=(d>0&&wsp[i]>0)?d*Math.min(1,wsp[i]):0;flux+=fx[i];p2[i]=p1[i];p1[i]=l}
+  for(let k=24;k<=108;k++)raw[k]=sal(wsp,k);
+  const picks=pickNotes(wsp,T,.35,6);
+  lastMpm=null;if(picks.length<=1&&rms>.003){const p=mpm(tb.subarray(FN-WN));if(p&&p.c>.8&&p.f>25&&p.f<4500){const mf=12*Math.log2(p.f/(calv().ref||440))+69,m=Math.round(mf);lastMpm={m,c:Math.round((mf-m)*100),f:p.f};showBig(m,p.f,lastMpm.c)}}
+
+  for(const k of picks)kb.flash(k,'on',140);
+  {const id=picks.length>=3?identify(new Set(picks)):null,key=id?id.join():'';if(key&&key===chS.k){if(++chS.n===4)setChord(id[0],id[1],'')}else chS={k:key,n:1}}
+  /* notas nuevas: solo el sonido que aparece con cada golpe de martillo */
+  const ons=new Set(flux>1.5?pickNotes(fx,T*.3,.5,5):[]);
+  for(const k of expected()){if(!ons.has(k)&&sal(fx,k)>T*.2&&rootOk(k,fx))ons.add(k)}
+  const pk=new Set(picks),ex=new Set(expected());let pm=0;for(let k=24;k<=108;k++)if(pend[k]&&raw[k]>pm)pm=raw[k];
+  for(let k=24;k<=108;k++){
+    if(pend[k]&&now>pend[k]){const ok=(pk.has(k)||pk.has(k-12)||pk.has(k+12)||ex.has(k))&&raw[k]>T*.5&&raw[k]>=pm*.4&&rootOk(k);
+      if(ok){let dup=false;for(let j=k-24;j<=k+24;j+=12)if(j!==k&&now-lastOn[j]<150)dup=true;lastOn[k]=now;pend[k]=0;if(!dup)fire(k,raw[k])}else if(now-pend[k]>100)pend[k]=0}
+    else if(!pend[k]&&ons.has(k)&&now-lastOn[k]>140)pend[k]=now}}
+let chS={k:'',n:0};const lastPc=new Float64Array(12);let nowv=0;const now_=()=>nowv;
+function fire(k,s){if(CALM){if(CALM.ph==='p'&&k%12===0){if(CALM.meas)return;CALM.hits.push({s,c:null});CALM.meas={k:60,at:nowv+260};calDraw()}return}
+  const m=lastMpm&&lastMpm.m%12===k%12?lastMpm.m:k,t=nowv;if(t-lastPc[k%12]<150)return;lastPc[k%12]=t;if(!lastMpm)showBig(m,null,0);noteIn(m,'mic')}
+/* ---------- calibración ---------- */
+function calOpen(){if(!micOn){micToggle();return}CALM={ph:'q',t0:performance.now(),hits:[]};const o=$('#onb');o.hidden=false;document.body.style.overflow='hidden';calDraw()}
+function calClose(){CALM=null;$('#onb').hidden=true;document.body.style.overflow='';calInfo()}
+function calTick(now){if(CALM.meas&&now>=CALM.meas.at){CALM.hits[CALM.hits.length-1].c=measureCents(CALM.meas.k);CALM.meas=null;if(CALM.hits.length>=3){calFinish();return}}if(CALM.ph==='q'){const p=Math.min(1,(now-CALM.t0)/2200),b=$('#calBar');if(b)b.style.width=p*100+'%';if(p>=1){CALM.ph='p';calDraw()}}}
+function calDraw(){const c=CALM,o=$('#onb');if(!c)return;let h='';
+  if(c.ph==='q')h=`<h2>Silencio un momento</h2><p class="mut" style="text-align:center;max-width:36ch">Estoy midiendo el ruido de la habitación para no confundirlo con el piano.</p><div class="obbar" style="width:min(420px,90%);flex:none"><i id="calBar" style="width:0"></i></div>`;
+  if(c.ph==='p')h=`<h2>Toca el Do central 3 veces</h2><p class="mut" style="text-align:center;max-width:40ch">Fuerte y claro, dejando sonar cada nota. Es el Do del centro del piano, a la izquierda de las dos teclas negras del medio. Pon el móvil sobre el atril.</p><div class="row" style="justify-content:center;gap:16px;margin:20px 0">${[0,1,2].map(i=>`<span style="width:38px;height:38px;border-radius:50%;border:3px solid ${i<c.hits.length?'var(--ok)':'var(--ln)'};background:${i<c.hits.length?'var(--ok)':'none'}"></span>`).join('')}</div>`;
+  if(c.ph==='ok')h=`<h2>¡Calibrado!</h2><div class="oplan">${c.msg.map(t=>`<div><span>${t}</span></div>`).join('')}</div><button class="btn" id="calDone">Empezar a tocar</button>`;
+  o.innerHTML=`<div style="flex:1"></div>${h}${c.ph!=='ok'?'<button class="btn alt" id="calSkip" style="background:none;border:0;color:var(--mut)">Saltar</button>':''}<div style="flex:1"></div>`;
+  const s=$('#calSkip');if(s)s.onclick=()=>{if(!D.cal){D.cal={thr:2.4,ref:440,sens:1};save()}calClose()};const d=$('#calDone');if(d)d.onclick=calClose}
+function calFinish(){const hs=CALM.hits,ss=hs.map(h=>h.s).sort((a,b)=>a-b),med=ss[1],thr=Math.min(7,Math.max(1.1,med*.3));
+  const cs=hs.map(h=>h.c).filter(c=>c!=null).sort((a,b)=>a-b),mc=cs.length?cs[cs.length>>1]:0,cents=Math.abs(mc)<=20?0:mc,old=calv().ref||440,ref=Math.abs(cents)<=45?old*2**(cents/1200):old;
+  D.cal={thr,ref,sens:calv().sens||1,at:today()};save();keyFreqs();
+  const ac2=Math.round(1200*Math.log2(ref/440));
+  CALM.msg=['La app ya conoce el volumen de tu piano y el ruido de tu habitación.',Math.abs(ac2)<10?'Tu piano está bien afinado.':`Tu piano está ${ac2>0?'un poco alto':'un poco bajo'} (${ac2>0?'+':''}${ac2} centésimas). La app lo tiene en cuenta para no equivocarse.`,'Si cambias de sitio o de piano, vuelve a calibrar desde Escuchar.'];CALM.ph='ok';calDraw()}
+function calInfo(){const c=D.cal,e=$('#calInfo');if(!e)return;e.textContent=c&&c.at?'Calibrado el '+c.at.split('-').reverse().join('/')+'. Afinación de referencia: La = '+c.ref.toFixed(1)+' Hz.':'Sin calibrar. Calíbralo con tu piano para que te escuche mucho mejor.';$('#sens').value=String((c&&c.sens)||1)}
+$('#calBtn').onclick=calOpen;
+$('#sens').oninput=e=>{D.cal=Object.assign({thr:2.4,ref:440},D.cal,{sens:+e.target.value});save()};
+calInfo();
 function setChord(r,q,why){$('#chordN').textContent=cn(r,q);$('#chordD').textContent=QUAL[q].map(i=>nshort(r+i)).join(' · ')+' — '+(q==='m'?'menor':'mayor')+(why?' · '+why:'')}
 function identify(set){const pcs=[...new Set([...set].map(m=>m%12))];if(pcs.length<2)return null;for(let r=0;r<12;r++)for(const q of Object.keys(QUAL)){const t=[...new Set(QUAL[q].map(i=>(r+i)%12))];if(t.length===pcs.length&&t.every(p=>pcs.includes(p)))return[r,q]}return null}
 
@@ -513,7 +581,7 @@ $('#lessons').addEventListener('click',e=>{const b=e.target.closest('[data-l]');
 function startLesson(id){const ex=LESSONS.find(x=>x.id===id);stopJam();L={ex,notes:ex.seq.flatMap((s,si)=>s.n.map(m=>({m,si}))),cur:0,hit:0,miss:0,off:0};$('#lList').style.display='none';$('#lPlay').classList.add('act');$('#pLvl').textContent=ex.lv;$('#pTit').textContent=ex.t;$('#pDesc').textContent=ex.d;$('#kin').classList.add('lesson');kb.clear('tone');kb.clear('scale');markT();center(L.notes[0].m);rollLoop();scrollTo({top:0,behavior:'smooth'})}
 function exitLesson(){L=null;kb.clear('hl');$('#kin').classList.remove('lesson');$('#lPlay').classList.remove('act');$('#lList').style.display='';renderLessons()}
 function markT(){kb.clear('hl');const t=L.notes[L.cur];kb.add('hl',[t.m]);$('#pNow').textContent=L.ex.seq[t.si].lab;$('#pBar').style.width=(L.cur/L.notes.length*100)+'%';$('#pHit').textContent=L.hit;$('#pMiss').textContent=L.miss;const tt=L.hit+L.miss;$('#pAcc').textContent=tt?Math.round(L.hit/tt*100)+'%':'—'}
-function lessonIn(m){const t=L.notes[L.cur];if(!t)return;if(m%12===t.m%12){L.hit++;D.hit++;kb.flash(m,'ok',250);L.cur++;L.off=1;$('#pHint').textContent='';if(L.cur>=L.notes.length)finish();else markT()}else{L.miss++;D.miss++;kb.flash(m,'bad',300);$('#pHint').textContent='Has tocado '+nm(m)+'. Busca '+nm(t.m)+'.';markT()}}
+function lessonIn(m,src){const t=L.notes[L.cur];if(!t)return;if(m%12===t.m%12){clearTimeout(missT);missT=null;L.lastHit=performance.now();L.hit++;D.hit++;kb.flash(m,'ok',250);L.cur++;L.off=1;$('#pHint').textContent='';if(L.cur>=L.notes.length)finish();else markT()}else if(src==='mic'){if(missT||performance.now()-(L.lastHit||0)<450)return;missT=setTimeout(()=>{missT=null;if(!L||L.notes[L.cur]!==t)return;L.miss++;D.miss++;kb.flash(m,'bad',300);$('#pHint').textContent='He oído '+nm(m)+'. Busca '+nm(t.m)+'.';markT()},320)}else{L.miss++;D.miss++;kb.flash(m,'bad',300);$('#pHint').textContent='Has tocado '+nm(m)+'. Busca '+nm(t.m)+'.';markT()}}
 function finish(){const acc=L.hit/(L.hit+L.miss),s=acc>=.9?3:acc>=.75?2:1,id=L.ex.id;D.done[id]=Math.max(D.done[id]||0,s);D.xp+=10*s;save();$('#pBar').style.width='100%';kb.clear('hl');
   const i=LESSONS.findIndex(x=>x.id===id),nx=LESSONS[i+1];
   dlg(`<h2 style="font-size:30px">¡Lección completada!</h2><p class="stars" style="font-size:34px">${'★'.repeat(s)}<span class="e">${'★'.repeat(3-s)}</span></p><p class="mut">Precisión: ${Math.round(acc*100)}% · +${10*s} puntos. ${s<3?'Repítela hasta conseguir 3 estrellas (90% o más).':'Perfecta. Sigue así.'}</p><div class="row"><button class="btn alt" data-x="rep">Repetir</button>${nx?'<button class="btn" data-x="next">Siguiente lección</button>':''}<button class="btn alt" data-x="out">Volver a la lista</button></div>`,a=>{if(a==='rep')startLesson(id);else if(a==='next')startLesson(nx.id);else exitLesson()})}
